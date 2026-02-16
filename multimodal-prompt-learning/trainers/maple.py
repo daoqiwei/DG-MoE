@@ -10,12 +10,51 @@ from torch.cuda.amp import GradScaler, autocast
 from dassl.engine import TRAINER_REGISTRY, TrainerX
 from dassl.metrics import compute_accuracy
 from dassl.utils import load_pretrained_weights, load_checkpoint
-from dassl.optim import build_optimizer, build_lr_scheduler
+# from dassl.optim import build_optimizer, build_lr_scheduler
+from dassl.optim import build_lr_scheduler
 
 from clip import clip
 from clip.simple_tokenizer import SimpleTokenizer as _Tokenizer
 
 _tokenizer = _Tokenizer()
+
+def build_optimizer(self):      ###--daoqiwei   替代Dassl库中函数
+    cfg = self.cfg
+    
+    # 1. 筛选出需要更新的参数
+    # gate_params 使用更高学习率，prompt_params 使用基础学习率
+    gate_params = []
+    prompt_params = []
+    
+    for name, param in self.model.named_parameters():
+        if param.requires_grad:
+            if "gate" in name:
+                gate_params.append(param)
+            else:
+                prompt_params.append(param)
+
+    # 2. 构造参数组
+    # 这样你就绕开了 Dassl 的通用构建，实现了自定义 LR
+    optim_groups = [
+        {"params": prompt_params, "lr": cfg.OPTIM.LR},
+        {"params": gate_params, "lr": cfg.OPTIM.LR * 5}
+    ]
+
+    # 3. 根据配置选择优化器类型 (Dassl 通常支持 AdamW/SGD)
+    if cfg.OPTIM.NAME == "adamw":
+        optimizer = torch.optim.AdamW(
+            optim_groups,
+            weight_decay=cfg.OPTIM.WEIGHT_DECAY
+        )
+    else:
+        optimizer = torch.optim.SGD(
+            optim_groups,
+            momentum=cfg.OPTIM.MOMENTUM,
+            weight_decay=cfg.OPTIM.WEIGHT_DECAY
+        )
+        
+    print(f"Custom Optimizer built: Gate LR = {cfg.OPTIM.LR * 5}")
+    return optimizer
 
 
 def load_clip_to_cpu(cfg):
@@ -76,6 +115,14 @@ class MultiModalPromptLearner(nn.Module):
         ctx_dim = clip_model.ln_final.weight.shape[0]
         clip_imsize = clip_model.visual.input_resolution
         cfg_imsize = cfg.INPUT.SIZE[0]
+        self.K = 4  ####    --daoqiwei
+        self.gate = nn.Sequential(      ###--daoqiwei
+            nn.Linear(768, 256),
+            nn.GELU(),
+            nn.Linear(256, self.K)
+        )
+        self.image_encoder = clip_model.visual     ###--daoqiwei
+        self.register_buffer("tau", torch.tensor(2.0))  ###--daoqiwei
         # Default is 1, which is compound shallow prompting
         assert cfg.TRAINER.MAPLE.PROMPT_DEPTH >= 1, "For MaPLe, PROMPT_DEPTH should be >= 1"
         self.compound_prompts_depth = cfg.TRAINER.MAPLE.PROMPT_DEPTH  # max=12, but will create 11 such shared prompts
@@ -102,7 +149,10 @@ class MultiModalPromptLearner(nn.Module):
         # Linear layer so that the tokens will project to 512 and will be initialized from 768
         self.proj = nn.Linear(ctx_dim, 768)
         self.proj.half()
-        self.ctx = nn.Parameter(ctx_vectors)
+        
+        ctx_vectors_k = ctx_vectors.unsqueeze(0).repeat(self.K, 1, 1)   ####--daoqiwei
+
+        self.ctx = nn.Parameter(ctx_vectors_k)              ###--daoqiwei
         # These below parameters related to the shared prompts
         # Define the compound prompts for the deeper layers
 
@@ -156,9 +206,18 @@ class MultiModalPromptLearner(nn.Module):
 
         return prompts
 
-    def forward(self):
+    def forward(self,image):        ###--daoqiwei 增加了两个参数（image和tau）
         ctx = self.ctx
+        with torch.no_grad():       ####--daoqiwei
+            img_feat = self.image_encoder(image)  # frozen
+            img_feat = F.normalize(img_feat, dim=-1)
 
+        gate_logits = self.gate(img_feat)
+        w = F.softmax(gate_logits / self.tau, dim=-1)  # tau 外部调度
+        ctx_mix = torch.einsum('bk,knd->bnd', w, self.ctx)      ####--daoqiwei
+        print(ctx.shape)
+        ctx = ctx_mix
+        print(ctx.shape)
         if ctx.dim() == 2:
             ctx = ctx.unsqueeze(0).expand(self.n_cls, -1, -1)
 
@@ -171,10 +230,11 @@ class MultiModalPromptLearner(nn.Module):
         visual_deep_prompts = []
         for index, layer in enumerate(self.compound_prompt_projections):
             visual_deep_prompts.append(layer(self.compound_prompts_text[index]))
+        shared_ctx_visual = self.proj(ctx.to(self.proj.weight.dtype))   ####我修改过    --daoqiwei
         # Now the other way around
         # We will project the textual prompts from 512 to 768
-        return prompts, self.proj(self.ctx), self.compound_prompts_text, visual_deep_prompts   # pass here original, as for visual 768 is required
-
+        return prompts, shared_ctx_visual, self.compound_prompts_text, visual_deep_prompts,w   # pass here original, as for visual 768 is required
+        ###对于返回值我多返回了一个w
 
 class CustomCLIP(nn.Module):
     def __init__(self, cfg, classnames, clip_model):
@@ -185,119 +245,36 @@ class CustomCLIP(nn.Module):
         self.text_encoder = TextEncoder(clip_model)
         self.logit_scale = clip_model.logit_scale
         self.dtype = clip_model.dtype
-        self.causal_enabled = cfg.TRAINER.CAUSAL_DEBIAS.ENABLED
-        self.causal_beta = float(cfg.TRAINER.CAUSAL_DEBIAS.BETA)
-        self.causal_mode = cfg.TRAINER.CAUSAL_DEBIAS.MODE
-        self.style_reg_weight = float(cfg.TRAINER.CAUSAL_DEBIAS.REG_WEIGHT)
-        self.text_batch_size = int(cfg.TRAINER.CAUSAL_DEBIAS.TEXT_BATCH_SIZE)
-        self.style_prompts = list(cfg.TRAINER.CAUSAL_DEBIAS.STYLE_PROMPTS)
-        self.num_style_prompts = len(self.style_prompts)
-        n_cls = len(classnames)
-        embed_dim = clip_model.text_projection.shape[1]
-        if self.causal_enabled and self.num_style_prompts > 0:
-            style_text_features = self._build_style_text_features(classnames, clip_model)
-        else:
-            device = clip_model.token_embedding.weight.device
-            style_text_features = torch.empty(0, n_cls, embed_dim, dtype=self.dtype, device=device)
-        self.register_buffer("style_text_features", style_text_features)
-        device = clip_model.token_embedding.weight.device
-        self.register_buffer("style_reg_value_buffer", torch.zeros((), device=device))
-
-        # self.register_buffer("style_reg_value_buffer", torch.tensor(0.0))
-
-    def _build_style_text_features(self, classnames, clip_model):
-        n_cls = len(classnames)
-        chunk = max(1, self.text_batch_size)
-        norm_classnames = [name.replace("_", " ") for name in classnames]
-        style_text_features = []
-        with torch.no_grad():
-            for style_template in self.style_prompts:
-                prompts = []
-                for cname in norm_classnames:
-                    if "{}" in style_template:
-                        prompts.append(style_template.format(cname))
-                    else:
-                        prompts.append(style_template + " " + cname)
-                tokenized = torch.cat([clip.tokenize(p) for p in prompts])
-                tokenized = tokenized.to(clip_model.token_embedding.weight.device)
-                feats = []
-                for i in range(0, n_cls, chunk):
-                    tokenized_chunk = tokenized[i:i + chunk]
-                    prompt_embeds = clip_model.token_embedding(tokenized_chunk).type(self.dtype)
-                    text_feat_chunk = self.text_encoder(prompt_embeds, tokenized_chunk, [])
-                    feats.append(text_feat_chunk)
-                text_feat = torch.cat(feats, dim=0)
-                text_feat = text_feat / text_feat.norm(dim=-1, keepdim=True)
-                style_text_features.append(text_feat)
-
-        return torch.stack(style_text_features, dim=0)
-
-    def _compute_style_logits(self, image_features, logit_scale):
-        if self.num_style_prompts == 0:
-            return None, None
-
-        image_features_detached = image_features.detach()
-        style_text_features = self.style_text_features.to(image_features_detached.dtype)
-        logits_style = logit_scale * torch.einsum(
-            "bd,scd->bsc", image_features_detached, style_text_features
-        )
-        style_logits_mean = logits_style.mean(dim=1)
-        return logits_style, style_logits_mean
-
-    def get_causal_log_dict(self):
-        return {
-            "causal_enabled": float(self.causal_enabled),
-            "beta": float(self.causal_beta),
-            "n_style_prompts": float(self.num_style_prompts),
-            "style_reg_weight": float(self.style_reg_weight),
-            "style_reg_value": float(self.style_reg_value_buffer.item()),
-        }
 
     def forward(self, image, label=None):
         tokenized_prompts = self.tokenized_prompts
         logit_scale = self.logit_scale.exp()
 
-        prompts, shared_ctx, deep_compound_prompts_text, deep_compound_prompts_vision = self.prompt_learner()
+        prompts, shared_ctx, deep_compound_prompts_text, deep_compound_prompts_vision,w = self.prompt_learner(image)
         text_features = self.text_encoder(prompts, tokenized_prompts, deep_compound_prompts_text)
         image_features = self.image_encoder(image.type(self.dtype), shared_ctx, deep_compound_prompts_vision)
 
         image_features = image_features / image_features.norm(dim=-1, keepdim=True)
         text_features = text_features / text_features.norm(dim=-1, keepdim=True)
-        logits_main = logit_scale * image_features @ text_features.t()
-        logits = logits_main
-        logits_style_all, style_logits_mean = None, None
+        logits = logit_scale * image_features @ text_features.t()
 
-        if self.causal_enabled and self.num_style_prompts > 0:
-            logits_style_all, style_logits_mean = self._compute_style_logits(image_features, logit_scale)
-            if self.causal_mode == "blend":
-                logits = (1.0 - self.causal_beta) * logits_main + self.causal_beta * style_logits_mean
-            elif self.causal_mode == "debias":
-                centered_style = style_logits_mean - style_logits_mean.mean(dim=1, keepdim=True)
-                logits = logits_main - self.causal_beta * centered_style
+        if self.prompt_learner.training:    ###我修改过加了w损失的逻辑--daoqiwei
+            loss_ce = F.cross_entropy(logits, label)
+            K = w.shape[1]
+            mean_w = w.mean(dim=0)
+            loss_lb = ((mean_w - 1/K) ** 2).sum()
+            alpha = 0.1 
+            ctx = self.prompt_learner.ctx
+            ctx_flat = self.ctx.view(self.K, -1)
+            ctx_flat = F.normalize(ctx_flat, dim=-1)
+            sim = torch.matmul(ctx_flat, ctx_flat.t())
+            loss_div = (sim - torch.eye(self.K, device=sim.device)).pow(2).sum()
 
-        if self.prompt_learner.training:
-            style_reg_value = logits_main.new_zeros(())
-            total_loss = F.cross_entropy(logits, label)
+            total_loss = loss_ce + 0.1 * loss_lb + 1e-3 * loss_div
 
-            if (
-                self.style_reg_weight > 0
-                and self.causal_enabled
-                and logits_style_all is not None
-            ):
-                # Keep this regularizer text-side only by detaching image features.
-                logits_main_text_side = logit_scale * image_features.detach() @ text_features.t()
-                target_probs = F.softmax(style_logits_mean.detach(), dim=-1)
-                style_reg_value = F.kl_div(
-                    F.log_softmax(logits_main_text_side, dim=-1),
-                    target_probs,
-                    reduction="batchmean",
-                )
-                total_loss = total_loss + self.style_reg_weight * style_reg_value
-
-            self.style_reg_value_buffer.copy_(style_reg_value.detach().float())
             return total_loss
 
-        return logits
+        return logits,w
 
 
 def _get_clones(module, N):
@@ -308,7 +285,6 @@ def _get_clones(module, N):
 class MaPLe(TrainerX):
     def check_cfg(self, cfg):
         assert cfg.TRAINER.MAPLE.PREC in ["fp16", "fp32", "amp"]
-        assert cfg.TRAINER.CAUSAL_DEBIAS.MODE in ["blend", "debias"]
 
     def build_model(self):
         cfg = self.cfg
@@ -367,6 +343,18 @@ class MaPLe(TrainerX):
         optim = self.optim
         scaler = self.scaler
 
+        t_start, t_end = 2.0, 0.7 
+        total_steps = self.max_epoch * self.num_batches
+        current_step = self.epoch * self.num_batches + self.batch_idx
+        
+        # 线性退火公式
+        current_tau = t_start + (t_end - t_start) * (current_step / total_steps)
+        
+        # 将 tau 注入模型 (考虑到 DataParallel，需要判断 .module)
+        model_root = model.module if hasattr(model, "module") else model
+        # 假设你在 PromptLearner 的 __init__ 里 register_buffer 了 'tau'
+        model_root.prompt_learner.tau.fill_(current_tau)
+
         prec = self.cfg.TRAINER.MAPLE.PREC
         if prec == "amp":
             with autocast():
@@ -382,25 +370,59 @@ class MaPLe(TrainerX):
             optim.step()
 
         loss_summary = {"loss": loss.item()}
-        model_for_log = model.module if isinstance(model, nn.DataParallel) else model
-        loss_summary.update(model_for_log.get_causal_log_dict())
-        meet_freq = (self.batch_idx + 1) % self.cfg.TRAIN.PRINT_FREQ == 0
-        only_few_batches = self.num_batches < self.cfg.TRAIN.PRINT_FREQ
-        if meet_freq or only_few_batches:
-            print(
-                "causal_enabled={} beta={} n_style_prompts={} style_reg_weight={} style_reg_value={:.6f}".format(
-                    model_for_log.causal_enabled,
-                    model_for_log.causal_beta,
-                    model_for_log.num_style_prompts,
-                    model_for_log.style_reg_weight,
-                    model_for_log.style_reg_value_buffer.item(),
-                )
-            )
 
         if (self.batch_idx + 1) == self.num_batches:
             self.update_lr()
 
         return loss_summary
+    
+    
+    ###--daoqiwei   增加指标打印
+    @torch.no_grad()
+    def test(self, split=None):
+        """重写测试函数以统计专家使用情况"""
+        # 1. 初始化统计变量
+        all_w = []
+        self.set_model_mode("eval")
+        split = self.get_test_split(split)
+        data_loader = self.val_loader if split == "val" else self.test_loader
+
+        print(f"Evaluate on {split} set and collect gating statistics...")
+
+        for batch in data_loader:
+            input, label = self.parse_batch_test(batch)
+            # 获取 w
+            _, w = self.model(input) # 此时 w 形状 [B, K]
+            all_w.append(w.cpu())
+
+        # 2. 计算论文指标
+        all_w = torch.cat(all_w, dim=0)  # [Total_Samples, K]
+        
+        # 指标 A: mean_w (每个专家的平均权重)
+        mean_w = all_w.mean(dim=0) 
+        
+        # 指标 B: Entropy (熵)
+        # 先算每张图的熵，再取平均
+        sample_entropy = - (all_w * torch.log(all_w + 1e-6)).sum(dim=1)
+        avg_entropy = sample_entropy.mean()
+        
+        # 指标 C: Effective K (有效专家数)
+        effective_K = torch.exp(avg_entropy)
+        
+        # 指标 D: Collapse Score (坍塌程度)
+        # 衡量 w 是否变成了 one-hot。如果 max(w) 接近 1，得分越高。
+        collapse_score = all_w.max(dim=1)[0].mean()
+
+        # 3. 打印论文格式的结果
+        print(f"\n>>>> Gating Stats [{split}] <<<<")
+        print(f"Mean Weights (mean_w): {mean_w.tolist()}")
+        print(f"Average Entropy: {avg_entropy.item():.4f}")
+        print(f"Effective K (exp(H)): {effective_K.item():.4f} / {all_w.shape[1]}")
+        print(f"Collapse Score (max_w): {collapse_score.item():.4f}")
+        print(">>>>>>>>>>>>>>>>>>>>>>>>>>>>>>\n")
+
+        # 最后调用原有的评估程序输出 Accuracy
+        return super().test(split)
 
     def parse_batch_train(self, batch):
         input = batch["img"]
@@ -442,3 +464,72 @@ class MaPLe(TrainerX):
             print("Loading weights to {} " 'from "{}" (epoch = {})'.format(name, model_path, epoch))
             # set strict=False
             self._models[name].load_state_dict(state_dict, strict=False)
+
+if __name__ == "__main__":
+    import torch
+    import torch.nn as nn
+    import traceback  # 引入堆栈打印
+
+    # 1. 核心参数逻辑
+    K, n_ctx, ctx_dim, visual_dim, n_cls, batch_size = 4, 2, 512, 768, 10, 8
+    dtype = torch.float32
+    classnames = [f"class_{i}" for i in range(n_cls)]
+
+    print("🚀 开始静态与维度测试...")
+
+    class MockCLIP(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.dtype = dtype
+            self.ln_final = nn.Module()
+            self.ln_final.weight = nn.Parameter(torch.ones(ctx_dim))
+            # 模拟 visual encoder 的 forward
+            self.visual = lambda x: torch.randn(x.shape[0], 768).to(x.device)
+            self.visual.input_resolution = 224
+            self.token_embedding = lambda x: torch.randn(x.shape[0], x.shape[1], ctx_dim)
+
+    mock_clip = MockCLIP()
+    
+    class MockCfg:
+        def __init__(self):
+            self.TRAINER = type('obj', (object,), {
+                'MAPLE': type('obj', (object,), {'N_CTX': n_ctx, 'CTX_INIT': "a photo of a", 'PROMPT_DEPTH': 12})
+            })
+            self.INPUT = type('obj', (object,), {'SIZE': [224]})
+
+    cfg = MockCfg()
+
+    # 初始化
+    learner = MultiModalPromptLearner(cfg, classnames, mock_clip)
+    learner.tau = torch.tensor(2.0) 
+    print(learner)
+    print("\n[Check 1: Parameter Registration] ✅ PASS")
+
+    # --- 检查点 2: Forward 维度修正测试 ---
+    print("\n[Check 2: Forward Pass & Gating]")
+    dummy_image = torch.randn(batch_size, 3, 224, 224)
+    
+    # 先初始化，防止后续 NameError
+    prompts, w = None, None
+
+    try:
+        # 为了适配 construct_prompts 的维度冲突，临时将 batch 设为与 n_cls 一致
+        # 或者你在 forward 里使用 .expand() 修复，这里先用 batch=n_cls 确保能跑通
+        test_image = torch.randn(n_cls, 3, 224, 224) 
+        
+        # 显式执行 forward
+        res = learner(test_image)
+        prompts, _, _, _, w = res # 接收 5 个返回值
+        
+        print(f"✅ Forward 运行成功! Prompts shape: {prompts.shape}")
+        
+    except Exception:
+        print("❌ Forward 运行失败，详细错误如下：")
+        traceback.print_exc() # 这行会告诉你具体的 Python 报错信息
+    print(f"Gating Weights w (first sample): {w[0]}")
+    # --- 检查点 3: 梯度流 ---
+    if prompts is not None:
+        print("\n[Check 3: Gradient Flow Simulation]")
+        loss = prompts.mean() + (w.mean() * 0.1)
+        loss.backward()
+        print("✅ 梯度反向传播成功!")

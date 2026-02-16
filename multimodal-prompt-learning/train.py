@@ -4,8 +4,6 @@ import torch
 from dassl.utils import setup_logger, set_random_seed, collect_env_info
 from dassl.config import get_cfg_default
 from dassl.engine import build_trainer
-from yacs.config import CfgNode as CN
-
 
 # custom
 import datasets.oxford_pets
@@ -129,22 +127,6 @@ def extend_cfg(cfg):
     cfg.TRAINER.VPT.PREC = "fp16"  # fp16, fp32, amp
     cfg.TRAINER.VPT.PROMPT_DEPTH_VISION = 1  # if set to 1, will represent shallow vision prompting only
     cfg.DATASET.SUBSAMPLE_CLASSES = "all"  # all, base or new
-
-    # Config for style-confounder causal debiasing
-    cfg.TRAINER.CAUSAL_DEBIAS = CN()
-    cfg.TRAINER.CAUSAL_DEBIAS.ENABLED = False
-    cfg.TRAINER.CAUSAL_DEBIAS.STYLE_PROMPTS = [
-        "a photo of a {}",
-        "a sketch of a {}",
-        "a watercolor painting of a {}",
-        "a cartoon of a {}",
-        "a blurry photo of a {}",
-        "a black and white photo of a {}",
-    ]
-    cfg.TRAINER.CAUSAL_DEBIAS.BETA = 0.2
-    cfg.TRAINER.CAUSAL_DEBIAS.MODE = "blend"  # blend or debias
-    cfg.TRAINER.CAUSAL_DEBIAS.REG_WEIGHT = 0.0
-    cfg.TRAINER.CAUSAL_DEBIAS.TEXT_BATCH_SIZE = 256
 
 
 def setup_cfg(args):
