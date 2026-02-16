@@ -185,6 +185,73 @@ class CustomCLIP(nn.Module):
         self.text_encoder = TextEncoder(clip_model)
         self.logit_scale = clip_model.logit_scale
         self.dtype = clip_model.dtype
+        self.causal_enabled = cfg.TRAINER.CAUSAL_DEBIAS.ENABLED
+        self.causal_beta = float(cfg.TRAINER.CAUSAL_DEBIAS.BETA)
+        self.causal_mode = cfg.TRAINER.CAUSAL_DEBIAS.MODE
+        self.style_reg_weight = float(cfg.TRAINER.CAUSAL_DEBIAS.REG_WEIGHT)
+        self.text_batch_size = int(cfg.TRAINER.CAUSAL_DEBIAS.TEXT_BATCH_SIZE)
+        self.style_prompts = list(cfg.TRAINER.CAUSAL_DEBIAS.STYLE_PROMPTS)
+        self.num_style_prompts = len(self.style_prompts)
+        n_cls = len(classnames)
+        embed_dim = clip_model.text_projection.shape[1]
+        if self.causal_enabled and self.num_style_prompts > 0:
+            style_text_features = self._build_style_text_features(classnames, clip_model)
+        else:
+            device = clip_model.token_embedding.weight.device
+            style_text_features = torch.empty(0, n_cls, embed_dim, dtype=self.dtype, device=device)
+        self.register_buffer("style_text_features", style_text_features)
+        device = clip_model.token_embedding.weight.device
+        self.register_buffer("style_reg_value_buffer", torch.zeros((), device=device))
+
+        # self.register_buffer("style_reg_value_buffer", torch.tensor(0.0))
+
+    def _build_style_text_features(self, classnames, clip_model):
+        n_cls = len(classnames)
+        chunk = max(1, self.text_batch_size)
+        norm_classnames = [name.replace("_", " ") for name in classnames]
+        style_text_features = []
+        with torch.no_grad():
+            for style_template in self.style_prompts:
+                prompts = []
+                for cname in norm_classnames:
+                    if "{}" in style_template:
+                        prompts.append(style_template.format(cname))
+                    else:
+                        prompts.append(style_template + " " + cname)
+                tokenized = torch.cat([clip.tokenize(p) for p in prompts])
+                tokenized = tokenized.to(clip_model.token_embedding.weight.device)
+                feats = []
+                for i in range(0, n_cls, chunk):
+                    tokenized_chunk = tokenized[i:i + chunk]
+                    prompt_embeds = clip_model.token_embedding(tokenized_chunk).type(self.dtype)
+                    text_feat_chunk = self.text_encoder(prompt_embeds, tokenized_chunk, [])
+                    feats.append(text_feat_chunk)
+                text_feat = torch.cat(feats, dim=0)
+                text_feat = text_feat / text_feat.norm(dim=-1, keepdim=True)
+                style_text_features.append(text_feat)
+
+        return torch.stack(style_text_features, dim=0)
+
+    def _compute_style_logits(self, image_features, logit_scale):
+        if self.num_style_prompts == 0:
+            return None, None
+
+        image_features_detached = image_features.detach()
+        style_text_features = self.style_text_features.to(image_features_detached.dtype)
+        logits_style = logit_scale * torch.einsum(
+            "bd,scd->bsc", image_features_detached, style_text_features
+        )
+        style_logits_mean = logits_style.mean(dim=1)
+        return logits_style, style_logits_mean
+
+    def get_causal_log_dict(self):
+        return {
+            "causal_enabled": float(self.causal_enabled),
+            "beta": float(self.causal_beta),
+            "n_style_prompts": float(self.num_style_prompts),
+            "style_reg_weight": float(self.style_reg_weight),
+            "style_reg_value": float(self.style_reg_value_buffer.item()),
+        }
 
     def forward(self, image, label=None):
         tokenized_prompts = self.tokenized_prompts
@@ -196,10 +263,39 @@ class CustomCLIP(nn.Module):
 
         image_features = image_features / image_features.norm(dim=-1, keepdim=True)
         text_features = text_features / text_features.norm(dim=-1, keepdim=True)
-        logits = logit_scale * image_features @ text_features.t()
+        logits_main = logit_scale * image_features @ text_features.t()
+        logits = logits_main
+        logits_style_all, style_logits_mean = None, None
+
+        if self.causal_enabled and self.num_style_prompts > 0:
+            logits_style_all, style_logits_mean = self._compute_style_logits(image_features, logit_scale)
+            if self.causal_mode == "blend":
+                logits = (1.0 - self.causal_beta) * logits_main + self.causal_beta * style_logits_mean
+            elif self.causal_mode == "debias":
+                centered_style = style_logits_mean - style_logits_mean.mean(dim=1, keepdim=True)
+                logits = logits_main - self.causal_beta * centered_style
 
         if self.prompt_learner.training:
-            return F.cross_entropy(logits, label)
+            style_reg_value = logits_main.new_zeros(())
+            total_loss = F.cross_entropy(logits, label)
+
+            if (
+                self.style_reg_weight > 0
+                and self.causal_enabled
+                and logits_style_all is not None
+            ):
+                # Keep this regularizer text-side only by detaching image features.
+                logits_main_text_side = logit_scale * image_features.detach() @ text_features.t()
+                target_probs = F.softmax(style_logits_mean.detach(), dim=-1)
+                style_reg_value = F.kl_div(
+                    F.log_softmax(logits_main_text_side, dim=-1),
+                    target_probs,
+                    reduction="batchmean",
+                )
+                total_loss = total_loss + self.style_reg_weight * style_reg_value
+
+            self.style_reg_value_buffer.copy_(style_reg_value.detach().float())
+            return total_loss
 
         return logits
 
@@ -212,6 +308,7 @@ def _get_clones(module, N):
 class MaPLe(TrainerX):
     def check_cfg(self, cfg):
         assert cfg.TRAINER.MAPLE.PREC in ["fp16", "fp32", "amp"]
+        assert cfg.TRAINER.CAUSAL_DEBIAS.MODE in ["blend", "debias"]
 
     def build_model(self):
         cfg = self.cfg
@@ -285,6 +382,20 @@ class MaPLe(TrainerX):
             optim.step()
 
         loss_summary = {"loss": loss.item()}
+        model_for_log = model.module if isinstance(model, nn.DataParallel) else model
+        loss_summary.update(model_for_log.get_causal_log_dict())
+        meet_freq = (self.batch_idx + 1) % self.cfg.TRAIN.PRINT_FREQ == 0
+        only_few_batches = self.num_batches < self.cfg.TRAIN.PRINT_FREQ
+        if meet_freq or only_few_batches:
+            print(
+                "causal_enabled={} beta={} n_style_prompts={} style_reg_weight={} style_reg_value={:.6f}".format(
+                    model_for_log.causal_enabled,
+                    model_for_log.causal_beta,
+                    model_for_log.num_style_prompts,
+                    model_for_log.style_reg_weight,
+                    model_for_log.style_reg_value_buffer.item(),
+                )
+            )
 
         if (self.batch_idx + 1) == self.num_batches:
             self.update_lr()
