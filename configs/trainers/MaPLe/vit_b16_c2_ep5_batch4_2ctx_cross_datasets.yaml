@@ -1,6 +1,6 @@
 DATALOADER:
   TRAIN_X:
-    BATCH_SIZE: 16  # 保持 8，这是这一轮 SOTA 的基础
+    BATCH_SIZE: 16  # 稳住显存
   TEST:
     BATCH_SIZE: 100
   NUM_WORKERS: 8
@@ -14,23 +14,13 @@ INPUT:
 
 OPTIM:
   NAME: "sgd"
-  # --------------------------------------------------------
-  # 【核心修改 1】降低 LR，防止 MoE 崩盘
-  # 原值: 0.0026 -> 新值: 0.001 (1e-3)
-  # --------------------------------------------------------
-  LR: 0.001
-  
-  MAX_EPOCH: 2
+  LR: 0.001  # 保持你的 1e-3，很稳
+  MAX_EPOCH: 5  # 【关键】给 MoE 足够的时间去分化专家
   LR_SCHEDULER: "cosine"
   WARMUP_EPOCH: 1
-  
-  # --------------------------------------------------------
-  # 【建议修改 2】让 LR 爬升更平滑 (如果你的代码支持 linear)
-  # 原值: "constant" -> 新值: "linear"
-  # 如果你的代码没有实现 linear，保持 constant 也可以，因为 LR 已经降了
-  # --------------------------------------------------------
-  WARMUP_TYPE: "constant" 
+  WARMUP_TYPE: "linear" # 【关键】软启动，保护 Gate
   WARMUP_CONS_LR: 2e-4
+  WARMUP_MIN_LR: 1e-5
 
 TRAIN:
   PRINT_FREQ: 20

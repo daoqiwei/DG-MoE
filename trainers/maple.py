@@ -115,17 +115,20 @@ class MultiModalPromptLearner(nn.Module):
         self.proj.half()
         
         ctx_vectors_k = ctx_vectors.unsqueeze(0).repeat(self.K, 1, 1)   ####--daoqiwei
-
-        self.ctx = nn.Parameter(ctx_vectors_k)              ###--daoqiwei
+        self.ctx = nn.Parameter(ctx_vectors_k + torch.randn_like(ctx_vectors_k) * 1e-4)         ###--daoqiwei
         # These below parameters related to the shared prompts
         # Define the compound prompts for the deeper layers
 
         # Minimum can be 1, which defaults to shallow MaPLe
         # compound prompts
-        self.compound_prompts_text = nn.ParameterList([nn.Parameter(torch.empty(n_ctx, 512))
-                                                      for _ in range(self.compound_prompts_depth - 1)])
-        for single_para in self.compound_prompts_text:
+        self.compound_prompts_text_all = nn.ParameterList([
+            nn.Parameter(torch.empty(self.K, n_ctx, 512)) 
+            for _ in range(self.compound_prompts_depth - 1)
+        ])
+        for single_para in self.compound_prompts_text_all:
             nn.init.normal_(single_para, std=0.02)
+
+
         # Also make corresponding projection layers, for each prompt
         single_layer = nn.Linear(ctx_dim, 768)
         self.compound_prompt_projections = _get_clones(single_layer, self.compound_prompts_depth - 1)
@@ -173,49 +176,57 @@ class MultiModalPromptLearner(nn.Module):
         return prompts
 
     def forward(self,image):        ###--daoqiwei 增加了两个参数（image和tau）
-        ctx = self.ctx
-        batch_size = image.shape[0]
         
         with torch.no_grad():       ####--daoqiwei
             img_feat = self.image_encoder(image.type(self.dtype)) 
             img_feat = F.normalize(img_feat, dim=-1)
-        # print(f"img_feat shape: {img_feat.shape}") # 预期应该是 [4, 768] (假设 batch=4)
-        gate_logits = self.gate(img_feat.float())
-        w = F.softmax(gate_logits / self.tau, dim=-1)  # tau 外部调度
-        # print(ctx.shape)
-        # print(f"w = {w.shape}")
-        ctx_mix = torch.einsum('bk,knd->bnd', w.to(self.ctx.dtype), self.ctx)   ####--daoqiwei
         
-        # 这里的 ctx 被你拿去扩展做文本了，这没问题
-        ctx = ctx_mix 
-        if ctx.dim() == 2:
-             ctx = ctx.unsqueeze(0).expand(self.n_cls, -1, -1)
+        gate_logits = self.gate(img_feat.float())
+        
+        w_soft = F.softmax(gate_logits / self.tau, dim=-1)   # [B,K]
+
+        # Top-1 hard routing
+        idx = torch.argmax(w_soft, dim=-1)                  # [B]
+        w_hard = F.one_hot(idx, num_classes=self.K).type_as(w_soft)  # [B,K]
+
+        # Straight-through: forward 用 hard，backward 用 soft
+        w = w_hard.detach() - w_soft.detach() + w_soft      # [B,K]
+
+        # 用“硬选择”生成视觉 prompt（但梯度仍回到 gate）
+        ctx_visual = torch.einsum('bk,knd->bnd', w.to(self.ctx.dtype), self.ctx)  # [B,n_ctx,512]
+        shared_ctx_visual = self.proj(ctx_visual.to(self.proj.weight.dtype))
+
+
+
+        ctx_text_all = self.ctx.unsqueeze(1).expand(-1, self.n_cls, -1, -1)
         
         prefix = self.token_prefix
         suffix = self.token_suffix
 
-        # 文本侧扩展 (Text Side Expansion)
-        if ctx.dim() == 3:
-            # ctx 变成了 [B, 1000, 2, 512]
-            ctx = ctx.unsqueeze(1).expand(-1, self.n_cls, -1, -1)
-            prefix = self.token_prefix.unsqueeze(0).expand(batch_size, -1, -1, -1)
-            suffix = self.token_suffix.unsqueeze(0).expand(batch_size, -1, -1, -1)
+        prompts_list = []
+        for k in range(self.K):
+            # 取出第 k 个专家的 ctx [n_cls, n_ctx, dim]
+            # construct_prompts 内部会自动拼接 prefix/suffix
+            # 注意：prefix/suffix 在这里不需要 expand batch，只需要匹配 n_cls
+            p = self.construct_prompts(ctx_text_all[k], prefix, suffix)
+            prompts_list.append(p)
             
-        prompts = self.construct_prompts(ctx, prefix, suffix)
+        prompts_all_experts = torch.stack(prompts_list, dim=0)
 
-        # 视觉侧深层 Prompt (保持不变)
+        
         visual_deep_prompts = []
         for index, layer in enumerate(self.compound_prompt_projections):
-            visual_deep_prompts.append(layer(self.compound_prompts_text[index]))
+            # 取出第 index 层的所有 K 个专家参数: [K, n_ctx, 512]
+            expert_deep_params = self.compound_prompts_text_all[index]
             
-        # =================================================================
-        # 【核心修正点】视觉侧浅层 Prompt
-        # 错误写法: shared_ctx_visual = self.proj(ctx.to(...)) -> ctx 已经是 [B, 1000, ...] 了
-        # 正确写法: 使用原始的 ctx_mix [B, 2, 512]
-        # =================================================================
-        shared_ctx_visual = self.proj(ctx_mix.to(self.proj.weight.dtype)) 
+            # 使用 w [B, K] 动态提取/混合出当前 Batch 专属的深层 Prompt: [B, n_ctx, 512]
+            # 这一步是让深层 Transformer 也实现 MoE 的核心！
+            target_deep_ctx = torch.einsum('bk,knd->bnd', w.to(expert_deep_params.dtype), expert_deep_params)
+            
+            visual_deep_prompts.append(layer(target_deep_ctx))
+            
         
-        return prompts, shared_ctx_visual, self.compound_prompts_text, visual_deep_prompts, w
+        return prompts_all_experts, shared_ctx_visual, self.compound_prompts_text_all, visual_deep_prompts, w
 
 class CustomCLIP(nn.Module):
     def __init__(self, cfg, classnames, clip_model):
@@ -228,25 +239,16 @@ class CustomCLIP(nn.Module):
         self.dtype = clip_model.dtype
 
     def forward(self, image, label=None):
-        # 1. 拿到基础数据
+        
         tokenized_prompts = self.tokenized_prompts
         logit_scale = self.logit_scale.exp()
 
-        # 2. 获取个性化 Prompt [B, 1000, 77, 512]
-        # 注意：这里会消耗大量显存，因为 prompts 很大
-        prompts, shared_ctx, deep_compound_prompts_text, deep_compound_prompts_vision, w = self.prompt_learner(image)
-        
-        # 3. 准备 Text Encoder 的输入
-        B, N, L, D = prompts.shape 
-        # [B*N, 77, 512] -> [4000, 77, 512]
-        prompts_flat = prompts.reshape(B * N, L, D) 
-        # [B*N, 77] -> [4000, 77] (修复点：必须expand并flatten)
-        tokenized_prompts_batched = self.tokenized_prompts.unsqueeze(0).expand(B, -1, -1).reshape(B * N, -1)
+        prompts_all, shared_ctx_v, deep_prompts_text, deep_prompts_vision, w = self.prompt_learner(image)
+        K, N, L, D = prompts_all.shape
+        prompts_flat = prompts_all.view(K * N, L, D)
+        tokenized_prompts_expanded = self.tokenized_prompts.unsqueeze(0).expand(K, -1, -1).reshape(K * N, -1)
 
-        # -----------------------------------------------------------
-        # 4. 【核心手术】Gradient Checkpointing + Micro-Batching
-        # -----------------------------------------------------------
-        
+
         # 定义 wrapper (checkpoint 需要函数)
         def run_text_encoder_chunk(p, t, d):
             return self.text_encoder(p, t, d)
@@ -256,58 +258,56 @@ class CustomCLIP(nn.Module):
         micro_batch_size = 1000 
         text_feats_list = []
         
-        # 循环切片处理
+
         for i in range(0, prompts_flat.shape[0], micro_batch_size):
-            # 切出小块
             p_chunk = prompts_flat[i : i + micro_batch_size]
-            t_chunk = tokenized_prompts_batched[i : i + micro_batch_size]
-            
-            # 使用 checkpoint 运行！(节省 70% 显存)
-            # 注意：deep_compound_prompts_text 如果是共享的，可以直接传
-            # 如果它也是 [B, N, ...] 形状，也需要切片，但原生 MaPLe 通常是全局共享
-            feat_chunk = checkpoint(run_text_encoder_chunk, p_chunk, t_chunk, deep_compound_prompts_text)
+            t_chunk = tokenized_prompts_expanded[i : i + micro_batch_size]
+            # 注意：deep_prompts_text 通常是共享的，不需要切片
+            feat_chunk = checkpoint(run_text_encoder_chunk, p_chunk, t_chunk, deep_prompts_text)
             text_feats_list.append(feat_chunk)
             
         # 拼回去 -> [4000, 512]
-        text_features = torch.cat(text_feats_list, dim=0)
-        
-        # -----------------------------------------------------------
-
-        # 5. 图像编码 (显存占用小，直接跑)
-        image_features = self.image_encoder(image.type(self.dtype), shared_ctx, deep_compound_prompts_vision)
-
-        # 6. 归一化
-        image_features = image_features / image_features.norm(dim=-1, keepdim=True)
+        text_features = torch.cat(text_feats_list, dim=0) # [K*N, 512]
+        text_features = text_features.view(K, N, -1) # [K, n_cls, 512]
         text_features = text_features / text_features.norm(dim=-1, keepdim=True)
+
+
+        image_features = self.image_encoder(image.type(self.dtype), shared_ctx_v, deep_prompts_vision)
+        image_features = image_features / image_features.norm(dim=-1, keepdim=True) # [B, 512]
+
+        logits_per_expert = torch.einsum('bd,knd->kbn', image_features, text_features)
+
+        w_expanded = w.permute(1, 0).unsqueeze(-1)
+        logits = (logits_per_expert * w_expanded).sum(dim=0)
         
-        # 7. 【修正点】计算 Logits [B, 1000]
-        # 先把 text_features 变回 [B, N, D]
-        text_features = text_features.reshape(B, N, -1)
-        
-        # 使用 Batch Matrix Multiply:
-        # [B, 1, 512] @ [B, 512, 1000] -> [B, 1, 1000]
-        logits = torch.bmm(image_features.unsqueeze(1), text_features.transpose(1, 2)).squeeze(1)
         logits = logits * logit_scale
 
-        # 8. Loss 计算
+
         if self.prompt_learner.training:
-            # Cross Entropy Loss (全量 1000 类)
+            # Cross Entropy
             loss_ce = F.cross_entropy(logits, label)
             
-            # 辅助 Loss (修复了属性引用错误)
-            K = w.shape[1]
-            mean_w = w.mean(dim=0)
-            loss_lb = ((mean_w - 1/K) ** 2).sum()
+            # Load Balancing Loss (必须加，防止坍塌)
+           # 用 hard onehot 的负载均衡（counts）
+            with torch.no_grad():
+                idx = torch.argmax(w, dim=-1)  # w forward 是 onehot，等价 hard
+                assign = F.one_hot(idx, num_classes=K).float()  # [B,K]
+
+            load = assign.mean(dim=0) + 1e-6
+
+            # 推荐：CV^2（比钉死均值更合理）
+            loss_lb = load.var() / (load.mean() ** 2)
+
             
-            # 修复 self.ctx -> self.prompt_learner.ctx
+            # Diversity Loss
             ctx = self.prompt_learner.ctx
             ctx_flat = ctx.reshape(K, -1)
             ctx_flat = F.normalize(ctx_flat, dim=-1)
             sim = torch.matmul(ctx_flat, ctx_flat.t())
-            # 修复 self.K -> K
             loss_div = (sim - torch.eye(K, device=sim.device)).pow(2).sum()
 
-            total_loss = loss_ce + 0.1 * loss_lb + 1e-3 * loss_div
+            # 建议稍微调高 loss_lb 的权重，因为 Logits 混合比特征混合更难对齐
+            total_loss = loss_ce + 0.01 * loss_lb + 1e-3 * loss_div
             return total_loss
 
         return logits, w
@@ -455,49 +455,74 @@ class MaPLe(TrainerX):
     ###--daoqiwei   增加指标打印
     @torch.no_grad()
     def test(self, split=None):
-        """重写测试函数以统计专家使用情况"""
-        # 1. 初始化统计变量
-        all_w = []
+        """
+        重写测试函数：
+        1. 手动解包 (logits, w)，修复 AttributeError
+        2. 统计 MoE 专家使用情况
+        3. 计算准确率
+        """
         self.set_model_mode("eval")
-        split = self.get_test_split(split)
-        data_loader = self.val_loader if split == "val" else self.test_loader
+        self.evaluator.reset()
 
-        print(f"Evaluate on {split} set and collect gating statistics...")
+        # 修复 split 获取逻辑 (绕过不存在的 get_test_split)
+        if split is None:
+            split = self.cfg.TEST.SPLIT
 
-        for batch in data_loader:
+        if split == "val" and self.val_loader is not None:
+            data_loader = self.val_loader
+        else:
+            split = "test"  # 默认回退到 test
+            data_loader = self.test_loader
+
+        print(f"Evaluate on the *{split}* set (Manual Loop)...")
+
+        all_w = []
+        
+        # --- 手动循环开始 ---
+        # 既然用了 Dassl，我们手动复刻它的评估循环，但在中间加入了解包逻辑
+        for batch_idx, batch in enumerate(data_loader):
             input, label = self.parse_batch_test(batch)
-            # 获取 w
-            _, w = self.model(input) # 此时 w 形状 [B, K]
+            
+            # 【核心修复】手动解包！
+            # 模型返回 (logits, w)，我们只把 logits 喂给评估器
+            output, w = self.model(input)
+            
+            # 收集 Gate 权重用于统计
             all_w.append(w.cpu())
 
-        # 2. 计算论文指标
-        all_w = torch.cat(all_w, dim=0)  # [Total_Samples, K]
-        
-        # 指标 A: mean_w (每个专家的平均权重)
-        mean_w = all_w.mean(dim=0) 
-        
-        # 指标 B: Entropy (熵)
-        # 先算每张图的熵，再取平均
-        sample_entropy = - (all_w * torch.log(all_w + 1e-6)).sum(dim=1)
-        avg_entropy = sample_entropy.mean()
-        
-        # 指标 C: Effective K (有效专家数)
-        effective_K = torch.exp(avg_entropy)
-        
-        # 指标 D: Collapse Score (坍塌程度)
-        # 衡量 w 是否变成了 one-hot。如果 max(w) 接近 1，得分越高。
-        collapse_score = all_w.max(dim=1)[0].mean()
+            # 让 Dassl 的评估器处理 logits 和 label
+            self.evaluator.process(output, label)
+        # -------------------
 
-        # 3. 打印论文格式的结果
-        print(f"\n>>>> Gating Stats [{split}] <<<<")
-        print(f"Mean Weights (mean_w): {mean_w.tolist()}")
-        print(f"Average Entropy: {avg_entropy.item():.4f}")
-        print(f"Effective K (exp(H)): {effective_K.item():.4f} / {all_w.shape[1]}")
-        print(f"Collapse Score (max_w): {collapse_score.item():.4f}")
-        print(">>>>>>>>>>>>>>>>>>>>>>>>>>>>>>\n")
+        # --- 统计 MoE 指标 ---
+        if len(all_w) > 0:
+            all_w = torch.cat(all_w, dim=0)  # [Total_Samples, K]
+            
+            # 1. 平均权重分布
+            mean_w = all_w.mean(dim=0)
+            
+            # 2. 熵 (Entropy): 衡量路由的混乱程度
+            # H = -sum(p * log(p))
+            sample_entropy = - (all_w * torch.log(all_w + 1e-6)).sum(dim=1)
+            avg_entropy = sample_entropy.mean()
+            
+            # 3. 有效专家数 (Effective K): exp(Entropy)
+            effective_K = torch.exp(avg_entropy)
+            
+            # 4. 坍塌分数: 看看是不是变成 One-hot 了 (越接近 1 越硬)
+            collapse_score = all_w.max(dim=1)[0].mean()
 
-        # 最后调用原有的评估程序输出 Accuracy
-        return super().test(split)
+            print(f"\n>>>> MoE Gating Stats [{split}] <<<<")
+            print(f"Mean Weights: {[f'{x:.4f}' for x in mean_w.tolist()]}")
+            print(f"Avg Entropy : {avg_entropy.item():.4f}")
+            print(f"Effective K : {effective_K.item():.4f} / {all_w.shape[1]}")
+            print(f"Collapse Sc : {collapse_score.item():.4f}")
+            print(">>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>\n")
+
+        # --- 最终计算准确率 ---
+        results = self.evaluator.evaluate()
+
+        return results
 
     def parse_batch_train(self, batch):
         input = batch["img"]
@@ -539,72 +564,3 @@ class MaPLe(TrainerX):
             print("Loading weights to {} " 'from "{}" (epoch = {})'.format(name, model_path, epoch))
             # set strict=False
             self._models[name].load_state_dict(state_dict, strict=False)
-
-if __name__ == "__main__":
-    import torch
-    import torch.nn as nn
-    import traceback  # 引入堆栈打印
-
-    # 1. 核心参数逻辑
-    K, n_ctx, ctx_dim, visual_dim, n_cls, batch_size = 4, 2, 512, 768, 10, 8
-    dtype = torch.float32
-    classnames = [f"class_{i}" for i in range(n_cls)]
-
-    print("🚀 开始静态与维度测试...")
-
-    class MockCLIP(nn.Module):
-        def __init__(self):
-            super().__init__()
-            self.dtype = dtype
-            self.ln_final = nn.Module()
-            self.ln_final.weight = nn.Parameter(torch.ones(ctx_dim))
-            # 模拟 visual encoder 的 forward
-            self.visual = lambda x: torch.randn(x.shape[0], 768).to(x.device)
-            self.visual.input_resolution = 224
-            self.token_embedding = lambda x: torch.randn(x.shape[0], x.shape[1], ctx_dim)
-
-    mock_clip = MockCLIP()
-    
-    class MockCfg:
-        def __init__(self):
-            self.TRAINER = type('obj', (object,), {
-                'MAPLE': type('obj', (object,), {'N_CTX': n_ctx, 'CTX_INIT': "a photo of a", 'PROMPT_DEPTH': 12})
-            })
-            self.INPUT = type('obj', (object,), {'SIZE': [224]})
-
-    cfg = MockCfg()
-
-    # 初始化
-    learner = MultiModalPromptLearner(cfg, classnames, mock_clip)
-    learner.tau = torch.tensor(2.0) 
-    print(learner)
-    print("\n[Check 1: Parameter Registration] ✅ PASS")
-
-    # --- 检查点 2: Forward 维度修正测试 ---
-    print("\n[Check 2: Forward Pass & Gating]")
-    dummy_image = torch.randn(batch_size, 3, 224, 224)
-    
-    # 先初始化，防止后续 NameError
-    prompts, w = None, None
-
-    try:
-        # 为了适配 construct_prompts 的维度冲突，临时将 batch 设为与 n_cls 一致
-        # 或者你在 forward 里使用 .expand() 修复，这里先用 batch=n_cls 确保能跑通
-        test_image = torch.randn(n_cls, 3, 224, 224) 
-        
-        # 显式执行 forward
-        res = learner(test_image)
-        prompts, _, _, _, w = res # 接收 5 个返回值
-        
-        print(f"✅ Forward 运行成功! Prompts shape: {prompts.shape}")
-        
-    except Exception:
-        print("❌ Forward 运行失败，详细错误如下：")
-        traceback.print_exc() # 这行会告诉你具体的 Python 报错信息
-    print(f"Gating Weights w (first sample): {w[0]}")
-    # --- 检查点 3: 梯度流 ---
-    if prompts is not None:
-        print("\n[Check 3: Gradient Flow Simulation]")
-        loss = prompts.mean() + (w.mean() * 0.1)
-        loss.backward()
-        print("✅ 梯度反向传播成功!")
